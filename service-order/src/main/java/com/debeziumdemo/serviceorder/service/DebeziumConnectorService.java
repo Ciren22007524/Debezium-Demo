@@ -25,8 +25,7 @@ public class DebeziumConnectorService {
     public void registerOutboxConnector() {
         // 刪除已有的connector
         deleteConnector();
-        Map<String, Object> config = new HashMap<>();
-        setConnectorParams(config);
+        Map<String, Object> config = buildConnectorConfig();
         Map<String, Object> payload = new HashMap<>();
         payload.put("name", props.getName());
         payload.put("config", config);
@@ -65,7 +64,9 @@ public class DebeziumConnectorService {
         }
     }
 
-    private void setConnectorParams(Map<String, Object> config) {
+    /** 組出要送給 Kafka Connect REST API 的 connector 設定 */
+    Map<String, Object> buildConnectorConfig() {
+        Map<String, Object> config = new HashMap<>();
         config.put("connector.class", props.getConnectorClass());
         config.put("database.hostname", props.getDatabase().getHostname());
         config.put("topic.prefix", props.getTopicPrefix());
@@ -88,7 +89,11 @@ public class DebeziumConnectorService {
         config.put("transforms.outbox.type", "io.debezium.transforms.outbox.EventRouter");
         config.put("transforms.outbox.route.by.field", "aggregatetype");
         config.put("transforms.outbox.route.topic.replacement", props.getTopicPrefix() + ".${routedByValue}");
-        config.put("transforms.outbox.table.fields.additional.placement", "eventtype:header:eventType");
+        // outbox 的 id 放進 header，消費端用它判斷事件是否處理過（Kafka 是 at-least-once，可能重送）。
+        // 不直接用 Debezium 預設的 "id" header：Spring Messaging 會用自己產生的 UUID 蓋掉同名 header。
+        config.put("transforms.outbox.table.fields.additional.placement",
+                "eventtype:header:eventType,id:header:eventId");
         config.put("transforms.outbox.table.expand.json.payload", "true");
+        return config;
     }
 }

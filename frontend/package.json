@@ -3,7 +3,7 @@
   "version": "0.0.1",
   "description": "debeziumdemo",
   "productName": "frontend",
-  "author": "larryjhong <larryjhong@fontrip.com>",
+  "author": "JhongCiRen <157352341+Ciren22007524@users.noreply.github.com>",
   "private": true,
   "scripts": {
     "lint": "eslint --ext .js,.ts,.vue ./",

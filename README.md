@@ -1,6 +1,10 @@
 # Debezium-Demo
 
-用 **Transactional Outbox + Debezium CDC** 實作微服務之間的事件傳遞：下單後，訂單服務只寫自己的資料庫，商品服務扣庫存、點數服務發回饋點數都靠 Kafka 事件非同步完成，不需要分散式交易，也不會出現「DB 寫成功但訊息沒送出」的雙寫問題。
+[![CI](https://github.com/Ciren22007524/debezium-demo/actions/workflows/ci.yml/badge.svg)](https://github.com/Ciren22007524/debezium-demo/actions/workflows/ci.yml)
+
+**事件驅動的微服務**：訂單、商品、點數三個服務各自擁有資料庫，彼此不直接呼叫，只透過 Kafka 事件溝通。
+
+下單後，訂單服務只寫自己的資料庫；商品服務扣庫存、點數服務發回饋點數，都由事件非同步完成。用 **Transactional Outbox + Debezium CDC** 保證「資料庫有寫入，事件就一定會送出」，消費端再用**冪等處理**保證「事件送兩次也只生效一次」，不需要分散式交易。
 
 **技術棧**：Java 21 ・ Spring Boot 3.4 ・ Spring Cloud Gateway ・ Spring Kafka ・ Debezium 2.5（MySQL connector + Outbox Event Router）・ Kafka ・ MySQL 8 ・ Quasar（Vue 3 + TypeScript）・ Docker Compose ・ Gradle 多模組
 
@@ -19,6 +23,7 @@
 2. Debezium 讀 MySQL binlog，把 `outbox_event` 的新資料轉成 Kafka 事件。應用程式完全不直接呼叫 Kafka producer。
 3. Debezium 的 **Outbox Event Router**（SMT）依 `aggregatetype` 決定 topic（`db_order.ORDER`），把 `eventtype` 放進 Kafka header，並展開 JSON payload。
 4. `service-product`、`service-point` 各自用不同的 consumer group 訂閱同一個 topic，各做各的事。
+5. Kafka 只保證**至少送達一次**，同一個事件可能被消費兩次。消費端把處理過的 `eventId` 記在自己的 `processed_event` 表，跟業務資料寫在同一個交易，重複的事件直接略過。
 
 ## 架構
 
@@ -61,12 +66,23 @@ sequenceDiagram
   O-->>U: 200 OK（不等下游）
   DB-->>D: binlog
   D->>K: db_order.ORDER（header eventType=ORDER_CREATED）
-  par 各自消費
-    K->>P: 扣庫存（State Pattern：SALE → SOLDOUT）
+  par 各自消費（eventId 已處理過就略過）
+    K->>P: 同一個交易：扣庫存＋記錄 eventId
   and
-    K->>T: 發回饋點數（訂單金額 ÷ 10）
+    K->>T: 同一個交易：發點數＋記錄 eventId
   end
 ```
+
+## 重送與失敗怎麼處理
+
+| 情況 | 處理方式 |
+| --- | --- |
+| 同一個事件送了兩次 | `processed_event` 已有這個 `eventId`，直接略過 |
+| 某個商品庫存不足、已售完 | 業務規則拒絕，重送也不會成功，只略過該項目，其他商品照扣 |
+| 非預期錯誤（例如兩筆訂單同時扣同一商品，樂觀鎖衝突） | 整張訂單的扣庫存一起回滾、不記錄 `eventId`，由 Kafka 重送整個事件重做 |
+
+最後一種情況是刻意設計的：如果每個商品各自一個交易，A 扣成功、B 失敗後重送，A 會被扣兩次。整張訂單放在同一個交易，重送時才能安全地整筆重做。
+
 
 ## 設計重點
 
@@ -74,8 +90,10 @@ sequenceDiagram
 | --- | --- | --- |
 | 原子寫入 | 訂單、明細、outbox 在同一個 `@Transactional` 內 | `service-order/.../service/OrderService.java` |
 | Connector 自動註冊 | `service-order` 啟動時透過 Kafka Connect REST API 重新註冊 connector，設定集中在 `application.yml` | `DebeziumStartupRunner`、`DebeziumConnectorService` |
-| 事件路由 | Outbox Event Router 依 `aggregatetype` 分 topic，`eventtype` 放 header，消費端不用解析 body 就能過濾 | `DebeziumConnectorService#setConnectorParams` |
+| 事件路由 | Outbox Event Router 依 `aggregatetype` 分 topic，`eventtype` 與 outbox `id` 放進 header（`eventType`、`eventId`），消費端不用解析 body 就能過濾 | `DebeziumConnectorService#buildConnectorConfig` |
 | 一對多廣播 | 商品、點數服務使用不同 consumer group，各自收到完整事件 | `*/infra/kafka/OutboxEventListener.java` |
+| 冪等消費 | `processed_event` 以 `eventId` 為主鍵，跟業務資料同一個交易寫入 | `ProductService#applyOrderCreated`、`PointService#applyOrderCreated` |
+| 樂觀鎖 | 商品有 `@Version`，同時扣同一商品時不會互相覆蓋 | `service-product/.../domain/model/TestProduct.java` |
 | 庫存狀態 | State Pattern：`SaleState` 扣庫存，歸零時轉為 `SOLDOUT`；`ProductStateFactory` 由 Spring 注入所有狀態 | `service-product/.../domain/state/` |
 | Outbox 清理 | 排程每 10 分鐘標記 30 分鐘前的事件為已處理，每天 03:30 刪除 30 天前的資料，避免 outbox 無限成長 | `service-order/.../job/OutboxCleanupJob.java` |
 | 單一入口 | Spring Cloud Gateway 依路徑轉發到各服務 | `service-gateway/src/main/resources/application.yml` |
@@ -134,6 +152,21 @@ curl localhost:8080/points
 | Kafka UI | http://localhost:8088 | `db_order.ORDER` topic 的訊息與 `eventType` header |
 | Kafka Connect REST | http://localhost:8183/connectors/order-connector/status | connector 是否為 `RUNNING` |
 
+## 測試
+
+```bash
+./gradlew test
+```
+
+| 測試 | 驗證什麼 |
+| --- | --- |
+| `OutboxCdcIntegrationTest` | 跑真的 MySQL、Kafka、Debezium Connect（Testcontainers）：服務啟動時註冊 connector，下單後事件出現在 `db_order.ORDER`，header 帶 `eventType`、`eventId` |
+| 商品、點數的 `OrderCreatedConsumerIntegrationTest` | 同一個事件送兩次到真的 Kafka，庫存只扣一次、點數只發一次 |
+| `ProductServiceTest`、`PointServiceTest` | 重複事件、部分商品被拒、樂觀鎖衝突時要整筆回滾 |
+| `SaleStateTest`、`DebeziumConnectorServiceTest` | 庫存狀態轉移；connector 的路由與 header 設定 |
+
+整合測試需要 Docker，沒有 Docker 時會自動略過；GitHub Actions 每個 PR 都會完整跑一次。
+
 ## 專案結構
 
 ```
@@ -150,11 +183,11 @@ docker-compose.yml  Kafka、Zookeeper、MySQL、Debezium Connect、Kafka UI
 
 這是用來驗證 Outbox + CDC 流程的 demo，以下是正式環境還需要處理的地方：
 
-- **消費端冪等**：Kafka 是 at-least-once，同一個事件可能送兩次。下一步是記錄已處理的 event id（或用 `orderId` 當唯一鍵），重複事件直接略過。
 - **失敗補償**：庫存不足目前只記 log。正式做法是由商品服務發出 `STOCK_REJECTED` 事件，讓訂單服務把訂單改為取消（Saga）。
 - **價格來源**：目前下單時的單價由前端傳入，正式環境應由商品服務提供。
 - **Outbox 清理依據**：目前以「寫入超過 30 分鐘」視為已送出；可改為讀取 connector offset 再標記。
-- **測試**：補上用 Testcontainers 跑 MySQL + Kafka 的整合測試。
+- **Dead Letter Topic**：非預期錯誤目前由 Spring Kafka 預設重試 10 次後記 log 並跳過；正式環境應轉送到 DLT，方便事後查明與重放。
+- **`processed_event` 清理**：紀錄會持續增加，可比照 outbox 加排程清掉超過保留期限的資料。
 
 ## License
 

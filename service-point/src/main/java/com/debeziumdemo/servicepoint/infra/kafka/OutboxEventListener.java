@@ -11,6 +11,7 @@ import org.springframework.messaging.handler.annotation.Header;
 import org.springframework.messaging.handler.annotation.Payload;
 import org.springframework.stereotype.Component;
 
+/** 訂閱訂單服務經 Debezium 送出的 outbox 事件，只負責解析，處理邏輯在 PointService */
 @Component
 @RequiredArgsConstructor
 @Slf4j
@@ -22,20 +23,16 @@ public class OutboxEventListener {
     public void handleOrderCreated(
             @Payload String payload,
             @Header("eventType") String eventType,
+            @Header("eventId") String eventId,
             @Header(KafkaHeaders.RECEIVED_TOPIC) String topic
     ) throws Exception {
-        log.info("收到事件：[{}]，來自 topic：[{}], 原始 payload: {}", eventType, topic, payload);
+        log.info("收到事件：[{}] eventId={}，來自 topic：[{}]", eventType, eventId, topic);
 
         if (!"ORDER_CREATED".equals(eventType)) return;
 
-        JsonNode root = objectMapper.readTree(payload);
-        JsonNode event = root.get("payload");
-
-        Long orderId = event.get("orderId").asLong();
-        int totalAmount = event.get("totalAmount").asInt();
-        int earnedPoints = totalAmount / 10;
-
-        pointService.addEarnPoints(orderId, earnedPoints, "購物回饋");
-        log.info("儲值點數完成：orderId={}, points={}", orderId, earnedPoints);
+        // JsonConverter 開啟 schema 時，事件本體在 payload 欄位
+        JsonNode event = objectMapper.readTree(payload).get("payload");
+        pointService.applyOrderCreated(
+                eventId, event.get("orderId").asLong(), event.get("totalAmount").asInt());
     }
 }

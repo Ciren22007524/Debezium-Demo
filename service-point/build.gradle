@@ -4,7 +4,7 @@ plugins {
     id 'application'
 }
 
-group = 'com.debenziumdemo'
+group = 'com.debeziumdemo'
 version = '0.0.1-SNAPSHOT'
 
 application {

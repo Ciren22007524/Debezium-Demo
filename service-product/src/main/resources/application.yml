@@ -3,7 +3,7 @@ server:
 
 spring:
   application:
-    name: debenziumdemo
+    name: service-product
 
   datasource:
     url: jdbc:mysql://localhost:3307/db_product

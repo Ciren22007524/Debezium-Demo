@@ -12,6 +12,10 @@ allprojects {
 }
 
 subprojects {
+    // Spring Boot 3.4.5 管理的 Testcontainers 1.20.x 用的 Docker API 版本太舊，
+    // Docker Engine 29（GitHub Actions 的 runner）會拒絕連線，整合測試因此被當成「沒有 Docker」而略過
+    ext['testcontainers.version'] = '1.21.4'
+
     apply plugin: 'java'
     apply plugin: 'io.spring.dependency-management'
 

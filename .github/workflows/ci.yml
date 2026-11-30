@@ -35,7 +35,12 @@ jobs:
         run: |
           skipped=$(grep -l '<skipped' service-*/build/test-results/test/*IntegrationTest.xml || true)
           if [ -n "$skipped" ]; then
-            echo "Integration tests were skipped:"; echo "$skipped"; exit 1
+            echo "Integration tests were skipped:"; echo "$skipped"
+            docker version || true
+            # 印出略過原因與 Testcontainers 的 log，不用下載 artifact 就能判斷
+            grep -h -A3 '<skipped' $skipped || true
+            grep -h -i 'docker' $skipped | head -20 || true
+            exit 1
           fi
 
       - name: Upload test reports

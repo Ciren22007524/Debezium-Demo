@@ -1,0 +1,64 @@
+# CI：後端跑單元測試與 Testcontainers 整合測試（MySQL、Kafka、Debezium Connect），前端確認可以建置
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Build and test
+        run: ./gradlew build --console=plain
+
+      # 整合測試在沒有 Docker 時會被略過；CI 有 Docker，略過代表設定出問題，要讓它失敗
+      - name: Ensure integration tests ran
+        run: |
+          skipped=$(grep -l '<skipped' service-*/build/test-results/test/*IntegrationTest.xml || true)
+          if [ -n "$skipped" ]; then
+            echo "Integration tests were skipped:"; echo "$skipped"; exit 1
+          fi
+
+      - name: Upload test reports
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-reports
+          path: service-*/build/reports/tests/test/
+
+  frontend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - run: npm ci
+      - run: npm run build

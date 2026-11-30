@@ -3,7 +3,7 @@ server:
 
 spring:
   application:
-    name: service-order
+    name: service-point
 
   datasource:
     url: jdbc:mysql://localhost:3307/db_point

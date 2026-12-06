@@ -1,0 +1,15 @@
+# 用 Cloudflare Tunnel 對外公開（不用開防火牆、不用固定 IP，家用電腦也可以）。
+#   docker compose -f docker-compose.yml -f deploy/compose.tunnel.yaml up -d --build
+# 需要在 .env 設 CLOUDFLARE_TUNNEL_TOKEN；Public Hostname 的 Service 填 http://web:80
+services:
+  tunnel:
+    image: cloudflare/cloudflared:2026.10.2
+    command: ["tunnel", "--no-autoupdate", "run"]
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:?請在 .env 設定 CLOUDFLARE_TUNNEL_TOKEN}
+    depends_on:
+      - web
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]

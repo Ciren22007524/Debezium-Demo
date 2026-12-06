@@ -9,15 +9,15 @@ spring:
     gateway:
       routes:
         - id: service-order
-          uri: http://localhost:8081
+          uri: ${ORDER_SERVICE_URL:http://localhost:8081}
           predicates:
             - Path=/orders/**
         - id: service-point
-          uri: http://localhost:8082
+          uri: ${POINT_SERVICE_URL:http://localhost:8082}
           predicates:
             - Path=/points/**
         - id: service-product
-          uri: http://localhost:8083
+          uri: ${PRODUCT_SERVICE_URL:http://localhost:8083}
           predicates:
             - Path=/products/**
 

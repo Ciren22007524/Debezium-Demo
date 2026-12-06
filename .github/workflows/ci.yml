@@ -67,3 +67,40 @@ jobs:
 
       - run: npm ci
       - run: npm run build
+
+  # 確認「只靠 Docker 一行啟動」真的能跑：建映像檔、起整套、下一張單，檢查庫存與點數有變
+  docker-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Start stack
+        run: docker compose up -d --build
+
+      - name: Order flow
+        run: |
+          for i in $(seq 1 90); do
+            curl -fs localhost:8080/api/products > /dev/null && break
+            sleep 5
+          done
+          curl -fs localhost:8080/api/products/1
+          # 等 Debezium connector 註冊完成
+          for i in $(seq 1 30); do
+            curl -fs localhost:8183/connectors/order-connector/status | grep -q '"state":"RUNNING"' && break
+            sleep 3
+          done
+          curl -fs -X POST localhost:8080/api/orders \
+            -H 'Content-Type: application/json' \
+            -d '[{"productId":1,"quantity":2,"price":50}]'
+          for i in $(seq 1 30); do
+            curl -fs localhost:8080/api/products/1 | grep -q '"stock":8' \
+              && curl -fs localhost:8080/api/points | grep -q '"orderId":1' \
+              && echo "庫存與點數都已更新" && exit 0
+            sleep 2
+          done
+          echo "事件沒有在時間內處理完"; exit 1
+
+      - name: Logs on failure
+        if: failure()
+        run: docker compose logs --tail 100

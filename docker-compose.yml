@@ -1,25 +1,41 @@
-version: '3.8'
+# 一行啟動整套（基礎設施 + 四個服務 + 前端）：
+#   docker compose up -d --build
+# 開 http://localhost:8080 。第一次會下載映像檔並編譯，約需 5–10 分鐘。
+#
+# 只想要基礎設施、服務自己用 IDE / ./gradlew bootRun 跑：
+#   docker compose up -d zookeeper kafka mysql connect kafka-ui
+#
+# 基礎設施的連接埠只綁 127.0.0.1，放到雲端主機也不會直接對外。
+name: debezium-demo
+
+x-labels: &labels
+  project: debeziumdemo
+
+x-service-env: &service-env
+  SPRING_DATASOURCE_USERNAME: root
+  SPRING_DATASOURCE_PASSWORD: ${MYSQL_ROOT_PASSWORD:-root}
+  SPRING_KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+  LOGGING_LEVEL_ORG_SPRINGFRAMEWORK_WEB_CLIENT_RESTTEMPLATE: INFO
+
 services:
+  # ---------- 基礎設施 ----------
   zookeeper:
-    image: confluentinc/cp-zookeeper:7.0.1
+    image: confluentinc/cp-zookeeper:7.6.1
     container_name: demo_zookeeper
     ports:
-      - "2181:2181"
+      - "127.0.0.1:2181:2181"
     environment:
       ZOOKEEPER_CLIENT_PORT: 2181
-    networks:
-      - debezium-net
     volumes:
       - zookeeper-data:/var/lib/zookeeper
-    labels:
-      - "project=debeziumdemo"
-      - "tier=infra"
+    labels: *labels
+    restart: unless-stopped
 
   kafka:
-    image: confluentinc/cp-kafka:7.0.1
+    image: confluentinc/cp-kafka:7.6.1
     container_name: demo_kafka
     ports:
-      - "9092:9092"
+      - "127.0.0.1:9092:9092"
     environment:
       KAFKA_BROKER_ID: 1
       KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
@@ -29,25 +45,26 @@ services:
       KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT_INTERNAL
       KAFKA_AUTO_CREATE_TOPICS_ENABLE: 'true'
       KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
-    networks:
-      - debezium-net
+      KAFKA_HEAP_OPTS: "-Xms256m -Xmx512m"
     depends_on:
       - zookeeper
     volumes:
       - kafka-data:/var/lib/kafka/data
-    labels:
-      - "project=debeziumdemo"
-      - "tier=infra"
+    healthcheck:
+      test: ["CMD-SHELL", "kafka-topics --bootstrap-server localhost:9092 --list > /dev/null"]
+      interval: 5s
+      timeout: 10s
+      retries: 30
+    labels: *labels
+    restart: unless-stopped
 
   mysql:
     image: mysql:8.0.34
     container_name: demo_mysql
     ports:
-      - "3307:3306"
+      - "127.0.0.1:3307:3306"
     environment:
-      MYSQL_ROOT_PASSWORD: root
-    networks:
-      - debezium-net
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-root}
     command: >
       --server-id=85744
       --log-bin=mysql-bin
@@ -56,15 +73,19 @@ services:
     volumes:
       - ./init:/docker-entrypoint-initdb.d
       - mysql-data:/var/lib/mysql
-    labels:
-      - "project=debeziumdemo"
-      - "tier=db"
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p$$MYSQL_ROOT_PASSWORD --silent"]
+      interval: 3s
+      timeout: 5s
+      retries: 40
+    labels: *labels
+    restart: unless-stopped
 
   connect:
     image: debezium/connect:2.5
     container_name: demo_connect
     ports:
-      - "8183:8083"
+      - "127.0.0.1:8183:8083"
     environment:
       BOOTSTRAP_SERVERS: kafka:29092
       GROUP_ID: product-cdc-connect
@@ -75,38 +96,111 @@ services:
       VALUE_CONVERTER: org.apache.kafka.connect.json.JsonConverter
       CONNECTOR_PLUGIN_PATH: /kafka/connect
       DATABASE_HISTORY_KAFKA_TOPIC: dbhistory.demo
-    networks:
-      - debezium-net
+      HEAP_OPTS: "-Xms256m -Xmx512m"
     depends_on:
-      - kafka
-      - mysql
-    labels:
-      - "project=debeziumdemo"
-      - "tier=infra"
+      kafka:
+        condition: service_healthy
+      mysql:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs http://localhost:8083/connectors > /dev/null"]
+      interval: 5s
+      timeout: 5s
+      retries: 40
+    labels: *labels
+    restart: unless-stopped
 
   kafka-ui:
-    image: provectuslabs/kafka-ui:latest
+    image: provectuslabs/kafka-ui:v0.7.2
     container_name: demo_kafka_ui
     ports:
-      - "8088:8080"
+      - "127.0.0.1:8088:8080"
     environment:
       KAFKA_CLUSTERS_0_NAME: local
       KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:29092
-      KAFKA_CLUSTERS_0_ZOOKEEPER: zookeeper:2181
+      # 唯讀：公開展示時訪客只能看，不能刪 topic 或送訊息
+      KAFKA_CLUSTERS_0_READONLY: "true"
     depends_on:
-      - kafka
-      - zookeeper
-    networks:
-      - debezium-net
-    labels:
-      - "project=debeziumdemo"
-      - "tier=infra"
+      kafka:
+        condition: service_healthy
+    labels: *labels
+    restart: unless-stopped
+
+  # ---------- 應用程式 ----------
+  order:
+    build: { context: ., args: { SERVICE: service-order } }
+    image: debezium-demo/service-order
+    container_name: demo_service_order
+    environment:
+      <<: *service-env
+      SPRING_DATASOURCE_URL: jdbc:mysql://mysql:3306/db_order
+      DEBEZIUM_CONNECTOR_ENDPOINT_URL: http://connect:8083/connectors
+      DEBEZIUM_CONNECTOR_DATABASE_PASSWORD: ${MYSQL_ROOT_PASSWORD:-root}
+    depends_on:
+      connect:
+        condition: service_healthy
+    labels: *labels
+    restart: unless-stopped
+
+  product:
+    build: { context: ., args: { SERVICE: service-product } }
+    image: debezium-demo/service-product
+    container_name: demo_service_product
+    environment:
+      <<: *service-env
+      SPRING_DATASOURCE_URL: jdbc:mysql://mysql:3306/db_product
+    depends_on:
+      kafka:
+        condition: service_healthy
+      mysql:
+        condition: service_healthy
+    labels: *labels
+    restart: unless-stopped
+
+  point:
+    build: { context: ., args: { SERVICE: service-point } }
+    image: debezium-demo/service-point
+    container_name: demo_service_point
+    environment:
+      <<: *service-env
+      SPRING_DATASOURCE_URL: jdbc:mysql://mysql:3306/db_point
+    depends_on:
+      kafka:
+        condition: service_healthy
+      mysql:
+        condition: service_healthy
+    labels: *labels
+    restart: unless-stopped
+
+  gateway:
+    build: { context: ., args: { SERVICE: service-gateway } }
+    image: debezium-demo/service-gateway
+    container_name: demo_service_gateway
+    environment:
+      ORDER_SERVICE_URL: http://order:8081
+      POINT_SERVICE_URL: http://point:8082
+      PRODUCT_SERVICE_URL: http://product:8083
+      LOGGING_LEVEL_ORG_SPRINGFRAMEWORK_CLOUD_GATEWAY: INFO
+      LOGGING_LEVEL_REACTOR_NETTY_HTTP_CLIENT: INFO
+    depends_on:
+      - order
+      - product
+      - point
+    labels: *labels
+    restart: unless-stopped
+
+  web:
+    build: ./frontend
+    image: debezium-demo/web
+    container_name: demo_web
+    ports:
+      - "${WEB_BIND:-127.0.0.1}:${WEB_PORT:-8080}:80"
+    depends_on:
+      - gateway
+    labels: *labels
+    restart: unless-stopped
 
 volumes:
   kafka-data:
   zookeeper-data:
   mysql-data:
-
-networks:
-  debezium-net:
-    driver: bridge

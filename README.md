@@ -98,59 +98,84 @@ sequenceDiagram
 | Outbox 清理 | 排程每 10 分鐘標記 30 分鐘前的事件為已處理，每天 03:30 刪除 30 天前的資料，避免 outbox 無限成長 | `service-order/.../job/OutboxCleanupJob.java` |
 | 單一入口 | Spring Cloud Gateway 依路徑轉發到各服務 | `service-gateway/src/main/resources/application.yml` |
 
-## 本機執行
+## 快速開始
 
-需要：Docker、JDK 21、Node.js 18 以上。
-
-**1. 啟動基礎設施**（Kafka、Zookeeper、MySQL、Debezium Connect、Kafka UI）
+只需要 [Docker](https://docs.docker.com/get-docker/)（Docker Desktop 或 Docker Engine + Compose v2），不用裝 JDK、Node.js。
 
 ```bash
-docker compose up -d
+git clone https://github.com/Ciren22007524/debezium-demo.git
+cd debezium-demo
+docker compose up -d --build
 ```
 
-MySQL 已開啟 `binlog-format=ROW`，啟動時 `init/init.sql` 會建立三個 database。
+開 http://localhost:8080 。第一次要下載映像檔並編譯，約 5–10 分鐘；整套約需 3 GB 記憶體。
 
-**2. 啟動四個服務**（各開一個終端機）
-
-```bash
-./gradlew :service-order:bootRun     # 8081，啟動時會自動註冊 Debezium connector
-./gradlew :service-product:bootRun   # 8083，會建立範例商品
-./gradlew :service-point:bootRun     # 8082
-./gradlew :service-gateway:bootRun   # 8080
-```
-
-**3. 啟動前端**
-
-```bash
-cd frontend
-npm install
-npx quasar dev
-```
-
-開發伺服器會把 `/api/*` 轉給 gateway（`localhost:8080`）。
+停止：`docker compose down`；連資料一起清掉：`docker compose down -v`。
 
 ### 用 curl 試一次
 
 ```bash
 # 查商品與庫存
-curl localhost:8080/products
+curl localhost:8080/api/products
 
 # 下單：商品 1 買 2 個
-curl -X POST localhost:8080/orders \
+curl -X POST localhost:8080/api/orders \
   -H 'Content-Type: application/json' \
   -d '[{"productId":1,"quantity":2,"price":50}]'
 
 # 幾秒後：庫存減少、點數多一筆
-curl localhost:8080/products/1
-curl localhost:8080/points
+curl localhost:8080/api/products/1
+curl localhost:8080/api/points
 ```
 
 ### 觀察事件
 
 | 工具 | 網址 | 看什麼 |
 | --- | --- | --- |
-| Kafka UI | http://localhost:8088 | `db_order.ORDER` topic 的訊息與 `eventType` header |
+| Kafka UI（唯讀） | http://localhost:8088 | `db_order.ORDER` topic 的訊息與 `eventType` header |
 | Kafka Connect REST | http://localhost:8183/connectors/order-connector/status | connector 是否為 `RUNNING` |
+
+### 開發模式（改程式時）
+
+需要 JDK 21、Node.js 18 以上。只用 Docker 起基礎設施，服務在本機跑：
+
+```bash
+docker compose up -d zookeeper kafka mysql connect kafka-ui
+./gradlew :service-order:bootRun     # 8081，啟動時會自動註冊 Debezium connector
+./gradlew :service-product:bootRun   # 8083，會建立範例商品
+./gradlew :service-point:bootRun     # 8082
+./gradlew :service-gateway:bootRun   # 8080
+cd frontend && npm install && npx quasar dev
+```
+
+## 部署到網路上
+
+同一份 `docker-compose.yml`，依主機環境疊一個設定檔。主機需要約 4 GB 記憶體（例：Oracle Cloud 免費 ARM、Hetzner CX22、家裡常開的電腦）。
+
+```bash
+# 新主機先裝 Docker（Ubuntu / Debian）
+./deploy/install-docker.sh
+
+cp .env.example .env   # 填入設定，並改掉 MYSQL_ROOT_PASSWORD
+./deploy/deploy.sh tunnel
+```
+
+| 方式 | 指令 | 需要 | 適合 |
+| --- | --- | --- | --- |
+| Cloudflare Tunnel | `./deploy/deploy.sh tunnel` | `.env` 的 `CLOUDFLARE_TUNNEL_TOKEN`；Public Hostname 的 Service 填 `http://web:80` | 家用電腦、沒有固定 IP、不想開防火牆 |
+| 自己的網域 + HTTPS | `./deploy/deploy.sh caddy` | `.env` 的 `DOMAIN`，DNS 指到主機，開 80／443 | 有公開 IP 的 VPS |
+| 只在本機 | `./deploy/deploy.sh local` | — | 內網展示 |
+
+更新版本也是重跑同一個指令（會 `git pull` 再重建）。公開展示建議每天把資料重置一次：
+
+```bash
+crontab -e
+# 加入：0 4 * * * /path/to/debezium-demo/deploy/reset-demo.sh >> /tmp/demo-reset.log 2>&1
+```
+
+對外只開放前端（含 `/api`）；MySQL、Kafka、Kafka UI 等連接埠只綁 `127.0.0.1`，Kafka UI 設為唯讀。
+
+> Render、Fly.io、Cloudflare Containers 等 PaaS 一次只跑一個容器，記憶體也不夠 Kafka + MySQL + 四個 JVM，這個專案不適合。
 
 ## 測試
 
@@ -176,7 +201,8 @@ service-product/    商品查詢、消費 ORDER_CREATED 扣庫存（State Patter
 service-point/      點數紀錄、消費 ORDER_CREATED 發回饋點數
 frontend/           Quasar 前端：商品列表、下單、訂單與點數查詢
 init/               MySQL 初始化 SQL
-docker-compose.yml  Kafka、Zookeeper、MySQL、Debezium Connect、Kafka UI
+docker-compose.yml  一鍵啟動整套（基礎設施 + 服務 + 前端）
+deploy/             部署設定：Cloudflare Tunnel、Caddy（自動 HTTPS）、主機安裝與重置腳本
 ```
 
 ## 已知限制與下一步
